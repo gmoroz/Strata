@@ -10415,7 +10415,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     cfg_direct_t1 = cfg.get("loop_direct_t1")
     if cfg_direct_t1 is not None and not isinstance(cfg_direct_t1, bool):
         raise SystemExit(f'[strata] config "loop_direct_t1" must be true or false, not {cfg_direct_t1!r}')
-    svc.loop_direct_t1 = bool(a.loop_direct_t1 or cfg_direct_t1 is True or qwen4_kind.loop_direct_default(cfg))
+    svc.loop_direct_t1 = bool(a.loop_direct_t1 or (cfg_direct_t1 if cfg_direct_t1 is not None
+                                                    else qwen4_kind.loop_direct_default(cfg)))
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)

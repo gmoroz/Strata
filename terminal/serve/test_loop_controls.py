@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import serve.server as server_module
+import serve.qwen4_kind as qwen4_kind
 from serve.frontend import ChatTemplate
 from serve.server import (
     ByteTokenizer,
@@ -168,6 +170,41 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
             user_args.set_flag([], "--loop-cd-think-ids", "248068 248069"),
             ["--loop-cd-think-ids", "248068", "248069"],
         )
+
+
+class LoopDirectConfig(unittest.TestCase):
+    def run_config(self, config: dict, *extra_args: str) -> bool:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "run.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            observed = {}
+
+            def stop_at_serve(svc: Service, host: str | None = None, port: int | None = None) -> None:
+                observed["loop_direct_t1"] = svc.loop_direct_t1
+                raise RuntimeError("reached serving")
+
+            with mock.patch.object(server_module, "serve", stop_at_serve):
+                with self.assertRaisesRegex(RuntimeError, "reached serving"):
+                    server_module.main([
+                        "--engine", "mock", "--port", "0", "--config", str(config_path),
+                        *extra_args,
+                    ])
+        return observed["loop_direct_t1"]
+
+    def test_loop_direct_t1_config_false_overrides_qwen4_default(self) -> None:
+        config = {
+            "model_name": "qwen4-35b-a3b",
+            "arch": "qwen4exp_q4_lite",
+            "backend": "cuda",
+            "qwen4_loop": "loop.safetensors",
+            "loop_direct_t1": False,
+        }
+        self.assertTrue(qwen4_kind.loop_direct_default(config))
+        self.assertFalse(self.run_config(config))
+        self.assertTrue(self.run_config({key: value for key, value in config.items() if key != "loop_direct_t1"}))
+        self.assertTrue(self.run_config({**config, "loop_direct_t1": True}))
+        self.assertTrue(self.run_config({key: value for key, value in config.items() if key != "loop_direct_t1"},
+                                        "--loop-direct-t1"))
 
 
 class LoopHttpIntegration(unittest.TestCase):
