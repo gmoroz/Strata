@@ -919,6 +919,9 @@ class ParallelService(FakeEngineCase):
         finally:
             self.svc.fifo.release()
         self.assertEqual(self.chat("next turn")["choices"][0]["message"]["content"], "ok, done.")
+        deadline = time.monotonic() + 10.0
+        while self.get("/v1/telemetry")["work"]["admission_reserved"] != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(self.get("/v1/telemetry")["work"]["admission_reserved"], 0)
 
     def test_queue_timeout_parallel_control_and_stream_formats(self):
