@@ -7,6 +7,7 @@
 #pragma once
 
 #include "q4_model.hpp"
+#include "q4_loop4hc_mode.hpp"
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <cuda_runtime.h>
@@ -23,6 +24,8 @@ namespace strata::q4lite {
 
 class KvElastic;   // q4_kv_elastic.hpp
 
+enum class ForwardPhase { prefill, decode };
+
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call
     int max_ctx = 8192;          // KV rows per attention layer
@@ -35,6 +38,8 @@ struct EngineOptions {
     int kv_init_cells = 8192;          // cells mapped at start with kv_elastic
     int slots = 1;                     // --parallel N: batch slots (independent sequences with their own state); 1 = the single-request engine as it was
     std::vector<KvElastic*> kv_elastic_more;   // elastic KV: the KvElastic of slots 1..N-1 (kv_elastic is slot 0's), owned by the caller
+    Loop4HCMode loop4hc_mode = Loop4HCMode::prompt_split;
+    bool loop4hc_mode_explicit = false;
     int loop_passes = 0;         // the owner's Loop (q4_loop.hpp): 0 = off (today's code path), 2 / 3 = recurrent core passes; CUDA graphs are off with it
     std::string loop_file;       // Qwen4-35B-A3B-Loop.safetensors
     std::string loop_coda = "universal";   // coda LoRA set: "compact" for the Compact tier, "universal" for Balanced / Ultra
@@ -89,7 +94,7 @@ public:
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
-    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr, ForwardPhase phase = ForwardPhase::prefill);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).

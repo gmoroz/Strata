@@ -12,6 +12,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+from types import ModuleType
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -19,6 +20,46 @@ from safetensors.torch import load_file, save_file
 
 SEED = 72417
 SIDECAR = "loop4hc_v30_qwen4_35b_zero_lora_fp32"
+
+
+def uniform_core(
+    layers: ModuleType, config: dict, tensors: dict[str, torch.Tensor],
+    anchor: torch.Tensor, common: dict[str, int | float], apply_bridges: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Run the reference schedule with a deterministic affine stand-in for each base layer."""
+    passes = 3
+    taps = {layer: [] for layer in config["mixer_layers"]}
+    exits = []
+    vectors = {}
+    hidden = anchor
+    cpu = torch.device("cpu")
+    for pass_index in range(passes):
+        remaining = passes - 1 - pass_index
+        conditioning = {"p_idx": pass_index - 1, "rem_idx": remaining, "dev": cpu}
+        dimensions = {**common, "num_candidates": pass_index + 1}
+        if pass_index and not apply_bridges:
+            hidden = anchor.clone()
+            vectors[f"split.entry.{pass_index}"] = hidden.contiguous()
+        elif pass_index:
+            entry = layers.Loop4HCPreFoldedWorkspaceEntry(rank=config["entry_rank"], **dimensions)
+            entry.load_from_ckpt(tensors, **conditioning)
+            hidden = entry(anchor, exits)
+            vectors[f"uniform.entry.{pass_index}"] = hidden.contiguous()
+        for layer in range(config["core_start"], config["core_end"]):
+            # the pass term stands in for each pass's own caches: without it m0 and the last exit coincide
+            hidden = hidden * 0.96875 + ((layer + 1) / 1024 + pass_index / 4096)
+            if layer in taps:
+                if pass_index and apply_bridges:
+                    mixer = layers.Loop4HCPreFoldedCrossPassMixer(rank=config["mixer_rank"], **dimensions)
+                    mixer.load_from_ckpt(tensors, layer_id=layer, **conditioning)
+                    hidden = mixer(hidden, taps[layer])
+                taps[layer].append(hidden)
+        exits.append(hidden)
+    if apply_bridges:
+        vectors["uniform.exit"] = hidden.contiguous()
+    else:
+        vectors["split.exit"] = exits[0].contiguous()
+    return vectors
 
 
 def main() -> None:
@@ -80,7 +121,9 @@ def main() -> None:
                 vectors[f"mixer.{layer}.{count_previous}"] = mixer(
                     anchor, full_history[:count_previous],
                 ).contiguous()
-    save_file(vectors, args.output, metadata={"reference": f"seed={SEED},p_idx=1,rem_idx=0"})
+        vectors.update(uniform_core(layers, config, tensors, anchor, common))
+        vectors.update(uniform_core(layers, config, tensors, anchor, common, apply_bridges=False))
+    save_file(vectors, args.output, metadata={"reference": f"seed={SEED}, includes Uniform T=3"})
 
 
 if __name__ == "__main__":

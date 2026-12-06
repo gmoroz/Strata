@@ -162,6 +162,23 @@ __global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict
 
 }  // namespace
 
+LoopFormat detect_loop_format(const std::string& path, std::string& err) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        err = "loop: cannot open " + path;
+        return LoopFormat::unknown;
+    }
+    std::map<std::string, TInfo> tensors;
+    std::map<std::string, std::string> meta;
+    uint64_t payload_offset = 0;
+    if (!read_header(file, tensors, meta, payload_offset, err)) return LoopFormat::unknown;
+    const auto format = meta.find("format");
+    if (format != meta.end() && format->second == "strata_dual_coda_loop_v1") return LoopFormat::dual_coda;
+    if (tensors.count("workspace_entry.q_proj")) return LoopFormat::loop4hc;
+    err = "loop: " + path + " is neither a strata_dual_coda_loop_v1 nor a Loop4-HC file";
+    return LoopFormat::unknown;
+}
+
 float* LoopAdapter::up(const std::vector<float>& v, std::string& err) {
     float* p = nullptr;
     if (cudaMalloc(reinterpret_cast<void**>(&p), v.size() * sizeof(float)) != cudaSuccess) { err = "loop: cudaMalloc failed"; return nullptr; }

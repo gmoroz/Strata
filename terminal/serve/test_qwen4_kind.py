@@ -426,6 +426,24 @@ class StrataServe(unittest.TestCase):
             gone = K.strata_engine_args({**cfg, F.MTP_CONFIG_KEY: str(Path(d) / "nowhere.strata")}, None, announce=False)
             self.assertNotIn("--mtp", gone)                                                # a missing file: the model starts without it
 
+    def test_loop_mode_config_uniform_reaches_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {**self.CFG, F.LOOP_CONFIG_KEY: str(loop), "qwen4_loop_mode": "uniform"}
+            args = server.engine_args(cfg, "strata-q4-lite", announce=False)
+        self.assertIn("--loop4hc-mode", args)
+        self.assertEqual(args[args.index("--loop4hc-mode") + 1], "uniform")
+
+    def test_loop_mode_config_prompt_split_reaches_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {**self.CFG, F.LOOP_CONFIG_KEY: str(loop), "qwen4_loop_mode": "prompt-split"}
+            args = server.engine_args(cfg, "strata-q4-lite", announce=False)
+        self.assertIn("--loop4hc-mode", args)
+        self.assertEqual(args[args.index("--loop4hc-mode") + 1], "prompt-split")
+
     def test_the_loop_key_becomes_the_two_flags_once_and_the_server_sends_loop_passes_one_for_thinking_off(self):
         with tempfile.TemporaryDirectory() as d:
             loop = Path(d) / F.LOOP_FILE

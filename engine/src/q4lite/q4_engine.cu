@@ -5,6 +5,9 @@
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
 #include "q4_loop.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "q4_loop4hc.hpp"
+#endif
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
@@ -83,6 +86,15 @@ struct Q4Engine::Impl {
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
+#if !defined(STRATA_USE_HIP)
+    std::unique_ptr<Loop4HCRuntime> loop4hc;
+#endif
+    bool has_loop() const {
+#if !defined(STRATA_USE_HIP)
+        if (loop4hc) return true;
+#endif
+        return loop != nullptr;
+    }
     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
     strata::kernels::PleTable* ple = nullptr;
@@ -281,15 +293,37 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
-    if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
+    LoopFormat loop_format = LoopFormat::unknown;
+    if (!opt.loop_file.empty() || opt.loop_passes >= 2) {
+        loop_format = detect_loop_format(opt.loop_file, err);
+        if (loop_format == LoopFormat::unknown) return false;
+    }
+    if (opt.loop4hc_mode_explicit && loop_format != LoopFormat::loop4hc) {
+        err = "--loop4hc-mode requires a Loop4-HC sidecar";
+        return false;
+    }
+    if (loop_format == LoopFormat::loop4hc) {
+#if defined(STRATA_USE_HIP)
+        err = "loop4hc: this adapter requires the CUDA build";
+        return false;
+#else
+        auto adapter = std::make_unique<Loop4HCRuntime>();
+        if (!adapter->load(opt.loop_file, c, opt.loop_passes, opt.max_tokens, opt.loop4hc_mode == Loop4HCMode::uniform, err)) return false;
+        if (opt.loop_passes > 1) {
+            opt.loop_core_start = adapter->core_start();
+            opt.loop_core_end = adapter->core_end();
+            I.loop4hc = std::move(adapter);
+        }
+#endif
+    } else if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
         I.loop.reset(new LoopAdapter);
         if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
-        I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
+    if (I.has_loop()) I.graphs = false;
     I.mix = make_mixers();
     if (!I.mix || !I.mix->init(model, opt, err)) {
         if (err.empty()) err = "the token mixers failed to initialise";
@@ -368,6 +402,9 @@ void Q4Engine::destroy() {
     I.graph_ready = false;
     if (I.mix) { I.mix->destroy(); I.mix.reset(); }
     if (I.loop) { I.loop->destroy(); I.loop.reset(); }
+#if !defined(STRATA_USE_HIP)
+    I.loop4hc.reset();
+#endif
     if (I.loop_anchor) { cudaFree(I.loop_anchor); I.loop_anchor = nullptr; }
     if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
     gpu::grouped_free(I.moe.gw);
@@ -393,7 +430,7 @@ void Q4Engine::destroy() {
 }
 
 void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
-bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
+bool Q4Engine::loop_loaded() const { return p_->has_loop(); }
 
 void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
@@ -465,7 +502,7 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
+bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out, ForwardPhase phase) {
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
@@ -653,7 +690,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
+    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.has_loop();
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple) {
         bool pok = true;
@@ -898,6 +935,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "h_out", I.h, HD);
         return true;
     };
+#if !defined(STRATA_USE_HIP)
+    if (I.loop4hc && !I.loop_bypass) {
+        const auto& adapter = *I.loop4hc;
+        for (int il = 0; il < adapter.core_start(); ++il)
+            if (!run_layer(il)) return false;
+        const bool apply_bridges = opt.loop4hc_mode == Loop4HCMode::uniform || phase == ForwardPhase::decode;
+        const bool core_ok = adapter.run_core(*I.mix, run_layer, I.h, N, s, apply_bridges, err);
+        I.mix->set_pass(0);
+        if (!core_ok) return false;
+        for (int il = adapter.core_end(); il < c.n_layers; ++il)
+            if (!run_layer(il)) return false;
+    } else
+#endif
     if (!loop_run) {
         for (int il = 0; il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
@@ -1020,7 +1070,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
 bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err) {
     Impl& I = *p_;
     if (I.nslots < 2) { err = "forward_segments: the engine has one slot (--parallel N)"; return false; }
-    if (I.loop && !I.loop_bypass) { err = "forward_segments: not with the Loop"; return false; }
+    if (I.has_loop() && !I.loop_bypass) { err = "forward_segments: not with the Loop"; return false; }
     if (I.spec_open) { err = "forward_segments: a speculative window is open"; return false; }
     if (nseg < 1) { err = "forward_segments: no segment"; return false; }
     int N = 0, nl = 0;

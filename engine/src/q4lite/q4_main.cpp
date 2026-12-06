@@ -65,6 +65,8 @@ struct Opts {
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
+    Loop4HCMode loop4hc_mode = Loop4HCMode::prompt_split;
+    bool loop4hc_mode_explicit = false;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
     std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
@@ -214,12 +216,24 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--loop4hc-mode") {
+            const std::string mode = next();
+            if (!parse_loop4hc_mode(mode, o.loop4hc_mode)) {
+                std::fprintf(stderr, "--loop4hc-mode must be uniform or prompt-split\n");
+                return false;
+            }
+            o.loop4hc_mode_explicit = true;
+        }
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
             o.ignored.push_back(w);
         }
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
+    }
+    if (!loop4hc_mode_has_sidecar(o.loop4hc_mode_explicit, o.loop_file)) {
+        std::fprintf(stderr, "--loop4hc-mode requires a Loop4-HC sidecar\n");
+        return false;
     }
     return true;
 }
@@ -425,8 +439,9 @@ int main(int argc, char** argv) {
     eo.capture = o.capture;
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
+    if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
-    if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
+    if (o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
@@ -434,14 +449,15 @@ int main(int argc, char** argv) {
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
     if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
-    if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
+    eo.loop_file = o.loop_file;
+    eo.loop_passes = o.loop_passes;
+    eo.loop4hc_mode = o.loop4hc_mode;
+    eo.loop4hc_mode_explicit = o.loop4hc_mode_explicit;
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
         for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
-        eo.loop_passes = o.loop_passes;
-        eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
     Q4Engine eng;
@@ -570,7 +586,7 @@ int main(int argc, char** argv) {
         g.push_back(cur);
         for (int i = 1; i < G; ++i) {
             int nxt = -1;
-            if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "bench forward: %s\n", err.c_str()); return 1; }
+            if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt, ForwardPhase::decode)) { std::fprintf(stderr, "bench forward: %s\n", err.c_str()); return 1; }
             cur = nxt;
             g.push_back(cur);
         }
@@ -578,7 +594,7 @@ int main(int argc, char** argv) {
             if (!prefill(cur)) return 1;
             const auto t0 = std::chrono::steady_clock::now();
             int nxt = -1;
-            for (int i = 0; i < 64; ++i) { if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt)) return 1; cur = nxt; }
+            for (int i = 0; i < 64; ++i) { if (!eng.forward(&cur, 1, 1, nullptr, err, &nxt, ForwardPhase::decode)) return 1; cur = nxt; }
             std::printf("bench: plain decode step %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0);
         }
         for (int n : ns) {
@@ -686,7 +702,7 @@ int main(int argc, char** argv) {
             for (int g = 0; g < o.gen; ++g) {
                 out.push_back(cur);
                 int nxt = -1;   // not &cur: forward() reads ids[] after it has written argmax_out
-                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt, ForwardPhase::decode)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                 cur = nxt;
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();

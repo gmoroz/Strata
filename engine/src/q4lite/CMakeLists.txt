@@ -150,6 +150,7 @@ if(NOT Q4LITE_HIP AND "60" IN_LIST Q4LITE_CUDA_ARCH)
 endif()
 target_link_libraries(q4lite_gpu PUBLIC q4lite_core ${_q4_rt})
 if(NOT Q4LITE_HIP)
+  target_sources(q4lite_gpu PRIVATE loop4hc_sidecar.cpp loop4hc_bridge.cu q4_loop4hc.cpp)
   set_target_properties(q4lite_gpu PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 

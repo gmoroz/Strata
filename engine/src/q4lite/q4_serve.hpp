@@ -491,14 +491,14 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
-                if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
+                if (!E.forward(&tok.back(), 1, 1, &lg, err, nullptr, ForwardPhase::decode)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
                 fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) {
+            if (!E.forward(&next, 1, 1, &lg, err, nullptr, ForwardPhase::decode)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }

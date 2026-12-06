@@ -19,6 +19,11 @@
 
 namespace strata::q4lite {
 
+enum class LoopFormat { unknown, dual_coda, loop4hc };
+
+/// Определяет формат по заголовку safetensors, не читая веса.
+LoopFormat detect_loop_format(const std::string& path, std::string& err);
+
 class LoopAdapter {
 public:
     ~LoopAdapter() { destroy(); }

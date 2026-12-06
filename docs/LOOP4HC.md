@@ -1,6 +1,19 @@
 # Loop4-HC bridge development
 
-This page is for developers testing the CUDA bridge for [Loop4-HC v3.0 Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B). The loader and bridges are standalone: they are **not connected to the engine forward pass**, and cannot yet serve the adapter.
+This page describes the CUDA support for [Loop4-HC v3.0 Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) in `strata-q4-lite`.
+
+## Choose a mode
+
+Keep the released FP32 safetensors and its JSON next to each other, with the same base name. For example, to generate from a prompt already encoded as comma-separated token IDs:
+
+```sh
+strata-q4-lite --model "$MODEL" --ple-gguf "$PLE" --ple-io direct --max-ctx 4096 \
+  --loop-adapter "$SIDECAR" --loop-passes 3 --ids-file "$PROMPT_IDS" --gen 32
+```
+
+Prompt-Split is the default. It runs the extra prompt passes from the anchor without bridges to fill their separate caches, then sends pass 0 to the coda. Generated tokens use all passes and bridges. Add `--loop4hc-mode uniform` to use bridges for prompt tokens too; `--loop4hc-mode prompt-split` selects the default explicitly. In the server JSON config, set `qwen4_loop_mode` to `uniform` or `prompt-split` alongside `qwen4_loop`.
+
+The startup log lists the mode, pass count, core range, and mixer layers. Use `--loop-passes 1` to validate the sidecar without enabling the bridges or adding caches. The CUDA engine verifies the release checkpoint against its pinned SHA-256. It identifies Loop4-HC by the tensor header, not by the file name.
 
 ## Run the bridge tests
 
@@ -31,7 +44,7 @@ cmake --build "$BUILD"
 ctest --test-dir "$BUILD" -V
 ```
 
-The comparison criterion and relative-error denominator are defined in [`loop4hc_test_util.hpp`](../engine/tests/q4lite/loop4hc_test_util.hpp). The tests print maximum absolute and relative errors. The mixer test covers all configured layers and one to three history states.
+The comparison criterion and relative-error denominator are defined in [`loop4hc_test_util.hpp`](../engine/tests/q4lite/loop4hc_test_util.hpp). The tests print maximum absolute and relative errors. The mixer test covers all configured layers and one to three history states. The forward test also checks the Uniform T=3 schedule with the release weights and deterministic stand-ins for the base layers.
 
 ## Sidecar and bridges
 
@@ -45,6 +58,6 @@ The implemented inference path keeps the anchor candidate: `drop_anchor_slot` in
 
 Strata's `strata_dual_coda_loop_v1` uses a different checkpoint and a per-layer mixer against one previous core output, with LoRA on extra core passes and coda. The Titus `alesha-v3` adapter also has a different format and its own single-previous-state bridge. Neither format is interchangeable with Loop4-HC's multiple same-layer history states and depth attention. See [Strata's loop adapter](LOOPED_ADAPTER.md) for its own status.
 
-## What remains
+## Forward pass
 
-The `strata-q4-lite` forward pass does not load or call these bridges. Integration must keep the core-entry anchor, core outputs per previous pass, and the per-layer taps for each previous pass; call workspace at each extra core entry and mixer at the corresponding layer exit. It must also manage device memory, pass conditioning and the loop's attention state. Uniform and Prompt-Split modes are not implemented here.
+With bridges enabled, each extra core pass starts with a workspace bridge that reads the prelude output and all earlier core exits. After each mixer layer, the bridge reads the earlier outputs of that same layer. Each pass has separate attention KV, indexer and GDN state. The coda runs once on the selected core output.

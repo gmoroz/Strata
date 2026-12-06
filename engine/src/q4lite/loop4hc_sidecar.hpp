@@ -8,6 +8,7 @@
 
 namespace strata::q4lite {
 
+inline constexpr int kLoop4HCLayers = 40;
 inline constexpr int kLoop4HCStreams = 4;
 inline constexpr int kLoop4HCHidden = 2048;
 inline constexpr int kLoop4HCWidth = kLoop4HCStreams * kLoop4HCHidden;

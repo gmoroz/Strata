@@ -54,7 +54,7 @@ Loop4HCConfig read_config(const std::filesystem::path& path) {
         json.at("base_model_id").str() != "Qwen/Qwen4-35B-A3B")
         throw std::runtime_error("expected Loop4-HC v3.0 zero-LoRA for Qwen4-35B-A3B");
 
-    require_int(json, "num_hidden_layers", 40);
+    require_int(json, "num_hidden_layers", kLoop4HCLayers);
     require_int(json, "hidden_size", kLoop4HCHidden);
     require_int(json, "hc_count", kLoop4HCStreams);
     require_int(json, "query_dim", kLoop4HCQuery);

@@ -6225,7 +6225,10 @@ class SilentEngine(unittest.TestCase):
             engine.proc.poll.return_value = -9                       # a kill with a full card in the log is still the OS's: the old hints stand
             with open(engine.log_path, "w", encoding="utf-8") as f:
                 f.write("cudaMalloc: out of memory\n")
-            self.assertIn("running out of RAM", engine.death_note())
+            resource = mock.MagicMock(RLIMIT_RTTIME=15, RLIM_INFINITY=-1)
+            resource.getrlimit.return_value = (-1, -1)
+            with mock.patch.dict(sys.modules, {"resource": resource}):
+                self.assertIn("running out of RAM", engine.death_note())
 
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         self._as_a_posix_pc()
@@ -6334,7 +6337,10 @@ class SilentEngine(unittest.TestCase):
                     self.assertIn("running out of RAM", self._on_windows(engine))        # the engine's own log says bad_alloc
             open(engine.log_path, "w").close()
             engine.proc.poll.return_value = -9                                          # the kernel's kill (the OOM killer) stays the RAM story
-            self.assertIn("running out of RAM", engine.death_note())
+            resource = mock.MagicMock(RLIMIT_RTTIME=15, RLIM_INFINITY=-1)
+            resource.getrlimit.return_value = (-1, -1)
+            with mock.patch.dict(sys.modules, {"resource": resource}):
+                self.assertIn("running out of RAM", engine.death_note())
 
     def test_prompt_chunks_set_the_wait(self):
         # a PP line every second, at 100 tok/s: far over a 0.3 s silence, but each chunk is on time for its size

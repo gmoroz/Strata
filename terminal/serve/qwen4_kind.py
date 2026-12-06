@@ -353,6 +353,9 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
+    loop_mode = cfg.get("qwen4_loop_mode")
+    if loop_mode is not None:
+        out += ["--loop4hc-mode", str(loop_mode)]
     return _with_parallel(_with_vision_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce)
 
 
