@@ -4,6 +4,7 @@
 // "__metadata__" object is skipped.  No third-party JSON code.  Header-only, host-only.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -59,12 +60,9 @@ struct Parser {
     }
     bool num(int64_t& v) {
         ws();
-        size_t j = i;
-        if (j < s.size() && s[j] == '-') ++j;
-        while (j < s.size() && s[j] >= '0' && s[j] <= '9') ++j;
-        if (j == i) return fail("number expected");
-        v = std::stoll(s.substr(i, j - i));
-        i = j;
+        const auto parsed = std::from_chars(s.data() + i, s.data() + s.size(), v);
+        if (parsed.ec != std::errc{}) return fail("integer expected");
+        i = static_cast<size_t>(parsed.ptr - s.data());
         return true;
     }
     bool skip_value() {               // any JSON value (for __metadata__ and unknown fields)
@@ -96,20 +94,10 @@ struct Parser {
 };
 }  // namespace st_detail
 
-// Parse the header of `path` into `out`.  Returns an empty string on success, else the reason.
-inline std::string st_read_header(const std::string& path, StFile& out) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return "cannot open " + path;
-    unsigned char len8[8];
-    if (std::fread(len8, 1, 8, f) != 8) { std::fclose(f); return "short file " + path; }
-    uint64_t n = 0;
-    for (int k = 7; k >= 0; --k) n = (n << 8) | len8[k];
-    if (n == 0 || n > (64u << 20)) { std::fclose(f); return "implausible header length in " + path; }
-    std::string text(n, '\0');
-    if (std::fread(&text[0], 1, n, f) != n) { std::fclose(f); return "short header in " + path; }
-    std::fclose(f);
+/// Parse an already-read safetensors JSON header, e.g. after hashing the original bytes.
+inline std::string st_parse_header(const std::string& text, StFile& out) {
     out = StFile{};
-    out.data_start = 8 + n;
+    out.data_start = 8 + text.size();
     st_detail::Parser p(text);
     if (!p.eat('{')) return "header is not a JSON object";
     if (p.eat('}')) return "";
@@ -134,10 +122,27 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
             } while (p.eat(','));
             if (!p.eat('}')) return "header: } expected";
         }
-        out.tensors[name] = t;
+        if (!out.tensors.emplace(name, std::move(t)).second) return "header: duplicate tensor " + name;
     } while (p.eat(','));
     if (!p.eat('}')) return "header: } expected at the end";
+    p.ws();
+    if (p.i != text.size()) return "header: trailing content";
     return "";
+}
+
+// Parse the header of `path` into `out`.  Returns an empty string on success, else the reason.
+inline std::string st_read_header(const std::string& path, StFile& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "cannot open " + path;
+    unsigned char len8[8];
+    if (std::fread(len8, 1, 8, f) != 8) { std::fclose(f); return "short file " + path; }
+    uint64_t n = 0;
+    for (int k = 7; k >= 0; --k) n = (n << 8) | len8[k];
+    if (n == 0 || n > (64u << 20)) { std::fclose(f); return "implausible header length in " + path; }
+    std::string text(n, '\0');
+    if (std::fread(&text[0], 1, n, f) != n) { std::fclose(f); return "short header in " + path; }
+    std::fclose(f);
+    return st_parse_header(text, out);
 }
 
 // Read the whole data section (one sequential read; the decoder converts from memory).

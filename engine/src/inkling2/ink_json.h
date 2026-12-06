@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,7 @@ namespace detail {
 struct JParser {
     const char* p;
     const char* end;
+    bool exact = false;
 
     void ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
@@ -158,6 +160,7 @@ struct JParser {
                 std::string k = parse_str();
                 if (peek() != ':') throw std::runtime_error("JSON: expected ':'");
                 ++p;
+                if (exact && v.o.count(k)) throw std::runtime_error("JSON: duplicate key " + k);
                 v.o.emplace(std::move(k), parse_val());
                 char d = peek();
                 if (d == ',') { ++p; continue; }
@@ -211,15 +214,16 @@ struct JParser {
             std::string tok(start, p);
             JVal v;
             v.t = JVal::NUM;
+            char* parsed_end = nullptr;
             if (!flt) {
                 v.is_int = true;
-                v.inum = std::strtoll(tok.c_str(), nullptr, 10);
+                v.inum = std::strtoll(tok.c_str(), &parsed_end, 10);
                 v.num = static_cast<double>(v.inum);
             } else {
-                v.is_int = false;
-                v.num = std::strtod(tok.c_str(), nullptr);
-                v.inum = static_cast<int64_t>(v.num);
+                v.num = std::strtod(tok.c_str(), &parsed_end);
             }
+            if (exact && parsed_end != tok.c_str() + tok.size())
+                throw std::runtime_error("JSON: invalid number");
             return v;
         }
         throw std::runtime_error(std::string("JSON: unexpected char '") + c + "'");
@@ -231,6 +235,15 @@ struct JParser {
 inline JVal json_parse(const std::string& text) {
     detail::JParser jp{text.data(), text.data() + text.size()};
     return jp.parse_val();
+}
+
+/// Parse a standalone document, rejecting duplicate keys and content after its root.
+inline JVal json_parse_exact(const std::string& text) {
+    detail::JParser jp{text.data(), text.data() + text.size(), true};
+    auto value = jp.parse_val();
+    jp.ws();
+    if (jp.p != jp.end) throw std::runtime_error("JSON: trailing content");
+    return value;
 }
 
 }  // namespace ink2
