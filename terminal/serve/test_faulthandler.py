@@ -20,6 +20,14 @@ import serve.server as server
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def no_crash_report():
+    """The deliberate crasher's child setup: a core limit of 1 makes the kernel skip a piped core_pattern (systemd-coredump,
+    apport), so the desktop shows no crash dialog; the exit status and the faulthandler output stay the same.  A limit
+    survives exec, unlike prctl(PR_SET_DUMPABLE)."""
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+
 class Arm(unittest.TestCase):
     def test_it_arms_with_every_thread(self):
         with mock.patch("faulthandler.enable") as enable:
@@ -79,7 +87,7 @@ class NativeDeath(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "SIGSEGV is the POSIX signal; the Windows path is tested by CPython itself")
     def test_a_native_death_names_the_python_line_that_died(self):
-        p = subprocess.run([sys.executable, "-c", CRASHER], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT},
+        p = subprocess.run([sys.executable, "-c", CRASHER], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT}, preexec_fn=no_crash_report,
                            capture_output=True, text=True, timeout=180)
         self.assertEqual(p.returncode, -signal.SIGSEGV)              # it died by the signal, as before
         self.assertIn("Fatal Python error", p.stderr)                # faulthandler spoke
@@ -92,7 +100,7 @@ class NativeDeath(unittest.TestCase):
                 "threading.Thread(target=lambda: threading.Event().wait(30), name='request-worker').start()\n" \
                 "def the_line_that_dies():"
         crasher = CRASHER.replace("def the_line_that_dies():", alive)
-        p = subprocess.run([sys.executable, "-c", crasher], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT},
+        p = subprocess.run([sys.executable, "-c", crasher], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT}, preexec_fn=no_crash_report,
                            capture_output=True, text=True, timeout=180)
         self.assertIn("Fatal Python error", p.stderr)
         self.assertIn("Thread 0x", p.stderr)                         # a live worker is in the report
@@ -110,7 +118,7 @@ class NativeDeath(unittest.TestCase):
                    "print('armed', server.arm_faulthandler(env={}), flush=True)\n"
                    "print('still serving', flush=True)\n"
                    "os.kill(os.getpid(), signal.SIGSEGV)\n")
-        p = subprocess.run([sys.executable, "-c", crasher], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT},
+        p = subprocess.run([sys.executable, "-c", crasher], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT}, preexec_fn=no_crash_report,
                            capture_output=True, text=True, timeout=180)
         self.assertRegex(p.stdout, r"armed (True|False)\nstill serving\n")
         self.assertEqual(p.returncode, -signal.SIGSEGV)
@@ -122,7 +130,7 @@ class NativeDeath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             log = os.path.join(d, "server.log")
             with open(log, "w") as f:
-                p = subprocess.run([sys.executable, "-c", CRASHER], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT},
+                p = subprocess.run([sys.executable, "-c", CRASHER], cwd=ROOT, env={**os.environ, "STRATA_ROOT": ROOT}, preexec_fn=no_crash_report,
                                    stdout=f, stderr=subprocess.STDOUT, timeout=180)
             with open(log, encoding="utf-8", errors="replace") as f:
                 text = f.read()

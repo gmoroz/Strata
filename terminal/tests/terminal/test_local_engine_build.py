@@ -84,6 +84,12 @@ class AddBuild(UpdaterCase):
 
     def test_refusals_write_nothing(self):
         ill = self.build(script="#!/bin/sh\nkill -ILL $$\n")
+        import resource
+        core = resource.getrlimit(resource.RLIMIT_CORE)
+        # The stub dies by SIGILL on purpose; the shell inherits a core limit of 1, at which the kernel skips a piped
+        # core_pattern (systemd-coredump, apport), so the desktop shows no crash dialog.
+        resource.setrlimit(resource.RLIMIT_CORE, (1, core[1]))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_CORE, core)
         with self.assertRaises(local_engine.AddBuildError) as cm:
             self.add(ill)
         self.assertIn("an instruction this processor does not have", str(cm.exception))

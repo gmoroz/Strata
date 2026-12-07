@@ -3216,8 +3216,18 @@ class StartCrashReported(unittest.TestCase):
             script.write_text(code, encoding="utf-8")
             real = server.subprocess.Popen
             out = io.StringIO()
-            with mock.patch.object(server.subprocess, "Popen",
-                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+
+            def fake_start(cmd, preexec_fn=None, **kw):
+                def child():
+                    # A fake engine may die by a signal on purpose: a core limit of 1 makes the kernel skip a piped core_pattern
+                    # (systemd-coredump, apport), so the desktop shows no crash dialog.  A limit survives exec, unlike prctl.
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+                    if preexec_fn:
+                        preexec_fn()                              # the server's own (CPU pinning, nice)
+                return real([sys.executable, str(script), *cmd[1:]], preexec_fn=child, **kw)
+
+            with mock.patch.object(server.subprocess, "Popen", fake_start), \
                     mock.patch.object(server, "narrate_start", lambda *a, **k: None), \
                     mock.patch.object(server, "START_RETRIES", retries), \
                     mock.patch.object(server.time, "sleep", lambda s: None), \
