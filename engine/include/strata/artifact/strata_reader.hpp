@@ -73,6 +73,10 @@ public:
     StrataFileReader& operator=(const StrataFileReader&) = delete;
 
     bool open(const std::string& path, std::string& err);
+#if defined(__linux__)
+    /// Open a container without populating the page cache; failures are reported in err.
+    bool open_direct(const std::string& path, std::string& err);
+#endif
     void close();
     bool is_open() const noexcept { return fp_ != nullptr; }
 
@@ -97,6 +101,11 @@ public:
     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const;
 
 private:
+    bool open_file(const std::string& path, std::string& err, bool direct);
+#if defined(__linux__)
+    uint8_t* direct_buffer_ = nullptr;
+    size_t direct_align_ = 0;
+#endif
     std::FILE* fp_ = nullptr;
     uint64_t file_size_ = 0;
     StrataHeader hdr_{};

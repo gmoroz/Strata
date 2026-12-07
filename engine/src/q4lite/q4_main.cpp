@@ -524,7 +524,7 @@ int main(int argc, char** argv) {
     if (!o.ple.empty() && o.ple_io != "direct") {
         const uint64_t phys = strata::platform::total_physical_memory();
         const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
-        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t pinned = el_mode == 1 ? el_experts.reserved_pinned_bytes() : model.expert_host_bytes;
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
         if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && need + (1ull << 30) <= room)) {

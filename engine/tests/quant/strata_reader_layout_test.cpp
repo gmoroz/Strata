@@ -325,6 +325,27 @@ int main() {
         rd.close();
         std::filesystem::remove(b.path);
     }
+#if defined(__linux__)
+    {
+        std::printf("  synthetic 16 KiB file through direct I/O\n");
+        Spec sp;
+        sp.k16 = true;
+        const Built pack = build("strata_layout_direct.strata", sp);
+        std::filesystem::resize_file(pack.path, pack.off[0] + pack.len[0]);
+        StrataFileReader rd;
+        std::string err;
+        const bool opened = rd.open_direct(pack.path.string(), err);
+        check(opened, "opens with the unpadded manifest at EOF");
+        check(rd.manifest_json() == manifest_text("inkling2_loop"), "manifest text from the short final page");
+        uint8_t bytes[3] = {};
+        check(rd.read_at(pack.off[4] + 5 * pack.page - 1, bytes, sizeof(bytes), err) &&
+              bytes[0] == 0 && bytes[1] == 0x45 && bytes[2] == 0x45, "unaligned read across a page boundary");
+        check(!rd.read_at(pack.off[0] + pack.len[0] - 1, bytes, sizeof(bytes), err) &&
+              has(err, "Short read"), "read past EOF is refused");
+        rd.close();
+        std::filesystem::remove(pack.path);
+    }
+#endif
     {
         std::printf("  synthetic 16 KiB file, Section 3 exactly one entry list (no padding)\n");
         Spec sp;

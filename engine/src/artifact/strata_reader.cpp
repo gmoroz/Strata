@@ -7,8 +7,21 @@
 
 #include <cstring>
 
+#if defined(__linux__)
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace strata::artifact {
 namespace {
+
+#if defined(__linux__)
+constexpr size_t kDirectReadBlock = 16ull << 20;
+#endif
 
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 #if defined(_WIN32)
@@ -21,6 +34,10 @@ bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 }  // namespace
 
 void StrataFileReader::close() {
+#if defined(__linux__)
+    std::free(direct_buffer_);
+    direct_buffer_ = nullptr;
+#endif
     if (fp_) {
         std::fclose(fp_);
         fp_ = nullptr;
@@ -48,16 +65,52 @@ bool StrataFileReader::is_vision_shard() const {
     return manifest_top_string("arch", arch) && arch == "inkling2_vision";
 }
 
+#if defined(__linux__)
+bool StrataFileReader::open_direct(const std::string& path, std::string& err) {
+    return open_file(path, err, true);
+}
+#endif
+
 bool StrataFileReader::open(const std::string& path, std::string& err) {
+    return open_file(path, err, false);
+}
+
+bool StrataFileReader::open_file(const std::string& path, std::string& err, [[maybe_unused]] bool direct) {
     close();
     fp_ = std::fopen(path.c_str(), "rb");
     if (!fp_) {
         err = "Failed to open .strata file: " + path;
         return false;
     }
+#if defined(__linux__)
+    if (direct) {
+        const int fd = fileno(fp_);
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags == -1 || fcntl(fd, F_SETFL, flags | O_DIRECT) == -1) {
+            err = "Cannot enable direct I/O for " + path + ": " + std::strerror(errno);
+            close();
+            return false;
+        }
+        direct_align_ = STRATA_PAGE_SIZE;
+#ifdef STATX_DIOALIGN
+        struct statx st{};
+        if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) == 0 && (st.stx_mask & STATX_DIOALIGN)) {
+            direct_align_ = std::max({direct_align_, static_cast<size_t>(st.stx_dio_mem_align),
+                                     static_cast<size_t>(st.stx_dio_offset_align)});
+        }
+#endif
+        void* bounce = nullptr;
+        if (direct_align_ > kDirectReadBlock || posix_memalign(&bounce, direct_align_, kDirectReadBlock) != 0) {
+            err = "Cannot allocate the aligned direct I/O buffer for " + path;
+            close();
+            return false;
+        }
+        direct_buffer_ = static_cast<uint8_t*>(bounce);
+    }
+#endif
     uint8_t frame[STRATA_PAGE_SIZE];
-    if (std::fread(frame, 1, STRATA_PAGE_SIZE, fp_) != STRATA_PAGE_SIZE) {
-        err = "Short read on .strata 4 KiB header frame";
+    if (direct ? !read_at(0, frame, sizeof(frame), err) : std::fread(frame, 1, sizeof(frame), fp_) != sizeof(frame)) {
+        if (!direct) err = "Short read on .strata 4 KiB header frame";
         close();
         return false;
     }
@@ -157,6 +210,38 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
         err = "File not open";
         return false;
     }
+#if defined(__linux__)
+    if (direct_buffer_) {
+        if (file_size_ != 0 && (abs_offset > file_size_ || bytes > file_size_ - abs_offset)) {
+            err = "Short read at offset " + std::to_string(abs_offset);
+            return false;
+        }
+        auto* dest = static_cast<uint8_t*>(dst);
+        while (bytes) {
+            // Ordinary aligned memory also accepts direct reads on backends whose pinned buffers do not.
+            const size_t skip = abs_offset % direct_align_;
+            const size_t count = std::min(bytes, kDirectReadBlock - skip);
+            const size_t aligned = (skip + count + direct_align_ - 1) / direct_align_ * direct_align_;
+            ssize_t got;
+            do {
+                got = pread(fileno(fp_), direct_buffer_, aligned, static_cast<off_t>(abs_offset - skip));
+            } while (got < 0 && errno == EINTR);
+            if (got < 0) {
+                err = "Direct read failed at offset " + std::to_string(abs_offset) + ": " + std::strerror(errno);
+                return false;
+            }
+            if (static_cast<size_t>(got) < skip + count) {
+                err = "Short read at offset " + std::to_string(abs_offset);
+                return false;
+            }
+            std::memcpy(dest, direct_buffer_ + skip, count);
+            dest += count;
+            abs_offset += count;
+            bytes -= count;
+        }
+        return true;
+    }
+#endif
     if (!seek_abs(fp_, abs_offset)) {
         err = "Seek failed at offset " + std::to_string(abs_offset);
         return false;

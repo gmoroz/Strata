@@ -3,10 +3,10 @@
 // The default build keeps every expert slab on the card (GpuModel::load, "Mode A").  With --elastic the routed experts (Section 4) live in ONE virtual range
 // (core/vmm.hpp: 2 MiB chunks, the base address never moves, so every captured CUDA graph stays valid) with the slabs packed in HOT ORDER (the file's STRP
 // profile, expert_hot_order in q4_tier.hpp; the same offsets in the card range and in the pinned copy).  So the experts on the card are a PREFIX of the pool,
-// mapped chunk by chunk; the rest is read in place from one pinned host copy (the KEXP kernels read a slab from any address and the slab table is device memory: a tier change is a table write, not a kernel change).
+// mapped chunk by chunk; the rest is read in place from a pinned host copy (the KEXP kernels read a slab from any address and the slab table is device memory: a tier change is a table write, not a kernel change).
 //
 //   VRAM    chunks [0, mapped)          slab address range_base + pool offset
-//   RAM     everything behind them      slab address pinned_arena + pool offset  (zero copy over PCIe)
+//   RAM     experts behind them         slab address within the RAM tier or a lazy pinned span (zero copy over PCIe)
 //
 // The KV pools of the attention layers (q4_kv_elastic.hpp) are VMM ranges too.  When the context grows they take 2 MiB chunks from the TAIL of the card's
 // expert prefix (the coldest experts on the card): the experts of those chunks are copied to the pinned arena first (device to host), their table entries
@@ -74,6 +74,8 @@ public:
     bool has_ssd() const;
     bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
     uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
+    /// Bytes charged to the PLE budget: startup RAM tier, its KV reserve, and the SSD ring.
+    uint64_t reserved_pinned_bytes() const;
 
     // chunks that are free on the card right now (not mapped under experts or KV) cannot exist here: the tier maps everything it can; this says how many
     // chunks the KV can still take: mapped expert chunks (all of them can leave)

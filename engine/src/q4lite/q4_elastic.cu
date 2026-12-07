@@ -80,9 +80,24 @@ bool usage_save(const std::string& path, const std::vector<float>& lt, uint64_t 
 struct ElasticExperts::Impl {
     GpuModel* m = nullptr;
     core::VmmRange range;
-    uint8_t* arena = nullptr;                  // pinned copy of the pool bytes [arena_lo, arena_hi): behind the card prefix (and the bytes of experts that left the card)
-    uint64_t arena_lo = 0, arena_hi = 0;
-    uint8_t* ap(uint64_t o) const { return arena + (o - arena_lo); }
+    uint8_t* arena = nullptr;                  // pinned copy of the pool bytes [arena_start, arena_hi): behind the initial card prefix
+    uint64_t arena_lo = 0, arena_hi = 0, arena_start = 0;
+    // Adjacent, non-overlapping spans of whole slabs up to arena_start, allocated as experts leave the card.
+    std::map<uint64_t, std::pair<uint64_t, uint8_t*>> homes;
+    uint64_t test_pin_limit = 0;
+    std::pair<uint64_t, uint8_t*> host_span(uint64_t o) const {
+        if (arena && o >= arena_start) return {arena_hi, arena + (o - arena_start)};
+        auto it = homes.upper_bound(o);
+        --it;
+        return {it->second.first, it->second.second + (o - it->first)};
+    }
+    uint8_t* ap(uint64_t o) const { return host_span(o).second; }
+    uint64_t ring_bytes() const { return ring ? static_cast<uint64_t>(stride) * slots : 0; }
+    uint64_t actual_pinned() const {
+        uint64_t bytes = arena ? arena_hi - arena_start : 0;
+        for (const auto& home : homes) bytes += home.second.first - home.first;
+        return bytes + ring_bytes();
+    }
     const uint8_t** d_tab = nullptr;           // device table [layer * n_exp + expert] -> slab address (model.d_slab_ptrs)
     const uint8_t** h_tab = nullptr;           // its pinned host mirror
     // ---- the SSD tier: experts beyond the RAM budget stay in the file; a pinned ring holds the ones the current layers selected
@@ -106,6 +121,7 @@ struct ElasticExperts::Impl {
     std::vector<uint64_t> starts;              // the slab offsets, ascending (pool order)
     // the start of the slab that contains byte pos (pos itself when it is a slab boundary): a chunk boundary can cut a slab, and the part below it moves with it
     uint64_t slab_floor(uint64_t pos) const {
+        if (pos == total) return pos;
         auto it = std::upper_bound(starts.begin(), starts.end(), pos);
         return it == starts.begin() ? pos : *(it - 1);
     }
@@ -174,6 +190,8 @@ void ElasticExperts::release() {
     cudaDeviceSynchronize();
     p_->range.release();
     if (p_->arena) { cudaFreeHost(p_->arena); p_->arena = nullptr; }
+    for (const auto& home : p_->homes) cudaFreeHost(home.second.second);
+    p_->homes.clear();
     if (p_->ring) { cudaFreeHost(p_->ring); p_->ring = nullptr; }
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
@@ -371,7 +389,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         // the pinned copy behind the prefix (the drive's experts are left in the file), and the ring of the SSD tier
         bool ok = true;
         const char* what = "";
-        e = opt.test_pin_limit_bytes && R - I.arena_lo > opt.test_pin_limit_bytes ? cudaErrorMemoryAllocation : cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
+        I.arena_start = I.slab_floor(P);
+        const uint64_t initial_bytes = R - I.arena_start;
+        e = initial_bytes == 0 ? cudaSuccess : opt.test_pin_limit_bytes && initial_bytes > opt.test_pin_limit_bytes ? cudaErrorMemoryAllocation : cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(initial_bytes));
         if (e != cudaSuccess) { I.arena = nullptr; (void) cudaGetLastError(); ok = false; what = "the RAM tier"; }
         if (ok && I.n_ssd) {
             I.align = 4096;
@@ -392,6 +412,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
     I.kv_reserve = opt.kv_reserve_bytes;
+    I.test_pin_limit = opt.test_pin_limit_bytes;
+    std::fprintf(stderr, "q4lite elastic: pinned experts after load: %llu MiB\n", static_cast<unsigned long long>(pinned_bytes() >> 20));
     if (!opt.quiet) {   // the slab size classes: the swaps pair slabs of the same size, so a class with nothing on the card cannot swap
         std::map<uint32_t, std::pair<int, int>> cls;
         for (size_t z = 0; z < n; ++z) { auto& c = cls[static_cast<uint32_t>(model.experts[z].body_bytes)]; ++c.first; if (I.end[z] <= P) ++c.second; }
@@ -479,31 +501,63 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
         if (se != cudaSuccess) { std::fprintf(stderr, "q4lite elastic: the card reports %s before the KV takes its chunks\n", cudaGetErrorString(se)); return false; }
     }
     const int64_t new_mapped = mapped_ - n;
-    uint64_t lo = I.prefix_bytes(new_mapped, gran_);
+    const uint64_t prefix = I.prefix_bytes(new_mapped, gran_);
     const uint64_t hi = I.prefix_bytes(mapped_, gran_);
-    if (!I.arena) {                      // everything was on the card: the host copy is made now, of the whole prefix (one device-to-host pass)
-        if (cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total)) != cudaSuccess) { I.arena = nullptr; (void) cudaGetLastError(); return false; }
-        I.arena_lo = 0;
-        I.arena_hi = I.total;
-        lo = 0;
-    }
-    lo = I.slab_floor(lo);               // a slab cut by the chunk boundary goes whole
-    if (lo < I.arena_lo) return false;   // the pinned home of the card prefix (--ram-budget-mib) is used up
+    const uint64_t lo = I.slab_floor(prefix);  // a slab cut by the chunk boundary goes whole
+    if (lo < I.arena_lo) return false;         // the pinned home of the card prefix (--ram-budget-mib) is used up
     // a slab cut by the TOP of the card prefix is on the host already (its card part was never written): only whole slabs below it are copied
-    const uint64_t hi_copy = hi >= I.total ? I.total : I.slab_floor(hi);
-    if (hi_copy > lo) {
-        cudaError_t e = cudaMemcpy(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost);
-        if (e != cudaSuccess) return false;
+    const uint64_t hi_copy = I.slab_floor(hi);
+    const uint64_t backed_from = I.homes.empty() ? I.arena_start : I.homes.begin()->first;
+    const uint64_t new_end = std::min(hi_copy, backed_from);
+    auto added = I.homes.end();
+    if (new_end > lo) {
+        uint8_t* home = nullptr;
+        const uint64_t bytes = new_end - lo;
+        cudaError_t e = I.test_pin_limit && I.actual_pinned() + bytes > I.test_pin_limit ? cudaErrorMemoryAllocation : cudaMallocHost(reinterpret_cast<void**>(&home), static_cast<size_t>(bytes));
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "q4lite elastic: cannot pin %llu MiB for KV growth: %s\n", static_cast<unsigned long long>(bytes >> 20), cudaGetErrorString(e));
+            (void) cudaGetLastError();
+            return false;
+        }
+        const auto [span, inserted] = I.homes.emplace(lo, std::make_pair(new_end, home));
+        if (!inserted) {
+            cudaFreeHost(home);
+            std::fprintf(stderr, "q4lite elastic: duplicate pinned span at pool offset %llu\n", static_cast<unsigned long long>(lo));
+            return false;
+        }
+        added = span;
     }
-    lo = I.prefix_bytes(new_mapped, gran_);
+    const auto discard_new_home = [&] {
+        if (added != I.homes.end()) {
+            cudaFreeHost(added->second.second);
+            I.homes.erase(added);
+        }
+    };
+    // A partial give can leave a span pinned. Reuse its allocation, but refresh the slabs that were on the card.
+    for (uint64_t pos = lo; pos < hi_copy;) {
+        const auto [span_end, dest] = I.host_span(pos);
+        const uint64_t end = std::min(span_end, hi_copy);
+        const cudaError_t e = cudaMemcpy(dest, I.range.base() + pos, static_cast<size_t>(end - pos), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "q4lite elastic: expert copy: %s\n", cudaGetErrorString(e));
+            discard_new_home();
+            return false;
+        }
+        pos = end;
+    }
     std::string err;
-    if (!I.publish(lo, err)) return false;
+    if (!I.publish(prefix, err)) {
+        std::fprintf(stderr, "q4lite elastic: %s\n", err.c_str());
+        discard_new_home();
+        return false;
+    }
     for (int64_t i = mapped_ - 1; i >= new_mapped; --i) {
         const unsigned long long h = I.range.unmap(i);
         if (h) out.push_back(h);
     }
     mapped_ = new_mapped;
     evicted_ += static_cast<uint64_t>(n);
+    std::fprintf(stderr, "q4lite elastic: pinned experts after take: %llu MiB\n", static_cast<unsigned long long>(pinned_bytes() >> 20));
     return true;
 }
 
@@ -512,24 +566,35 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     size_t used = 0;
-    while (used < chunks.size() && mapped_ < total_chunks_ && I.arena) {
-        const unsigned long long h = chunks[used];
-        if (!I.range.map_range(mapped_, mapped_ + 1, [h] { return h; })) break;
+    while (used < chunks.size() && mapped_ < total_chunks_ && (I.arena || !I.homes.empty())) {
         const uint64_t chunk_lo = static_cast<uint64_t>(mapped_) * gran_, hi = std::min<uint64_t>(I.total, chunk_lo + gran_);
         const uint64_t lo = I.slab_floor(chunk_lo);   // the part of a slab cut by the boundary that lies in the chunk below was never written to the card
-        const uint64_t hi_c = std::min<uint64_t>(hi, I.arena_hi);   // the part beyond the RAM budget (the drive's experts) is not promoted
-        if (lo < I.arena_lo || hi_c <= lo) { I.range.unmap(mapped_); break; }
-        if (cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice) != cudaSuccess) {
-            I.range.unmap(mapped_);
-            break;
+        const uint64_t hi_c = I.slab_floor(hi);
+        if (lo < I.arena_lo || hi_c > I.arena_hi) break;   // the part beyond the RAM budget (the drive's experts) is not promoted
+        const unsigned long long h = chunks[used];
+        if (!I.range.map_range(mapped_, mapped_ + 1, [h] { return h; })) break;
+        uint64_t pos = lo;
+        while (pos < hi_c) {
+            const auto [span_end, src] = I.host_span(pos);
+            const uint64_t end = std::min(span_end, hi_c);
+            if (cudaMemcpy(I.range.base() + pos, src, static_cast<size_t>(end - pos), cudaMemcpyHostToDevice) != cudaSuccess) break;
+            pos = end;
         }
+        if (pos != hi_c) { I.range.unmap(mapped_); break; }
         ++mapped_;
         ++used;
         ++promoted_;
     }
     for (size_t i = used; i < chunks.size(); ++i) core::vmm_chunk_free(chunks[i]);
     std::string err;
-    I.publish(I.prefix_bytes(mapped_, gran_), err);
+    const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
+    if (!I.publish(prefix, err)) { std::fprintf(stderr, "q4lite elastic: %s\n", err.c_str()); return; }
+    const uint64_t keep_from = I.slab_floor(prefix);
+    while (!I.homes.empty() && I.homes.begin()->second.first <= keep_from) {
+        cudaFreeHost(I.homes.begin()->second.second);
+        I.homes.erase(I.homes.begin());
+    }
+    std::fprintf(stderr, "q4lite elastic: pinned experts after give: %llu MiB\n", static_cast<unsigned long long>(pinned_bytes() >> 20));
 }
 
 
@@ -608,8 +673,12 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
 bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
 
 uint64_t ElasticExperts::pinned_bytes() const {
+    return p_ ? p_->actual_pinned() : 0;
+}
+
+uint64_t ElasticExperts::reserved_pinned_bytes() const {
     if (!p_) return 0;
-    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+    return p_->arena_hi - p_->arena_lo + p_->ring_bytes();   // the whole home is charged before the KV pins it: init sized it for the full context
 }
 
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {

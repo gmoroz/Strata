@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace strata::q4lite {
@@ -28,7 +29,15 @@ float f16_to_f32(uint16_t h) {
 
 bool Q4File::open(const std::string& path, std::string& err, bool keep_text) {
     close();
+#if defined(__linux__)
+    // The pack is read once at load; through the page cache those gigabytes push other programs' memory out.  A filesystem without O_DIRECT (tmpfs) reads it the usual way.
+    if (!rd_.open_direct(path, err)) {
+        std::fprintf(stderr, "q4lite: %s; reading the pack through the page cache\n", err.c_str());
+        if (!rd_.open(path, err)) return false;
+    }
+#else
     if (!rd_.open(path, err)) return false;
+#endif
     path_ = path;
     if (rd_.header().layout != artifact::StrataLayout::Page16K) {
         err = "not a .strata v1.1 file (the 16 KiB layout, section table at 0x20): " + path;
