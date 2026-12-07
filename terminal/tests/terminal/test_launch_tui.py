@@ -87,6 +87,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
+        p = mock.patch("strata_cli.launch.widgets.unicode_ok", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
         FakeRunner.instances.clear()
         FakeRunner.behaviour = "ok"
         FakeRunner.download = 0.0
