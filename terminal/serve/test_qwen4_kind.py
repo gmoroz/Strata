@@ -405,6 +405,13 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_strata_engine_args_ple_io_direct_reaches_the_engine(self):
+        # Without the flag the engine's --ple-io auto locks the whole PLE table in RAM whenever it fits the budget.
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--ple-io", "direct"]}
+        args = K.strata_engine_args(cfg, None, announce=False)
+        self.assertEqual(args[args.index("--ple-io") + 1], "direct")
+        self.assertEqual(args.count("--ple-io"), 1)
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
