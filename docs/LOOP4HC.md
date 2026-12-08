@@ -44,13 +44,17 @@ cmake --build "$BUILD"
 ctest --test-dir "$BUILD" -V
 ```
 
-The comparison criterion and relative-error denominator are defined in [`loop4hc_test_util.hpp`](../engine/tests/q4lite/loop4hc_test_util.hpp). The tests print maximum absolute and relative errors. The mixer test covers all configured layers and one to three history states. The forward test also checks the Uniform T=3 schedule with the release weights and deterministic stand-ins for the base layers.
+The comparison criterion and relative-error denominator are defined in [`loop4hc_test_util.hpp`](../engine/tests/q4lite/loop4hc_test_util.hpp). The tests print maximum absolute and relative errors. The workspace and mixer tests cover batches of one through five rows; the mixer test covers all configured layers and one to three history states. The forward test also checks the Uniform T=3 schedule with the release weights and deterministic stand-ins for the base layers.
+
+To measure the workspace and mixer calls on these weights, run `"$BUILD/loop4hc_bench" "$REF/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors" "$REF/loop4hc_v30_qwen4_35b_zero_lora_fp32.json" 9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214 "$BUILD-reference.safetensors"`. It uses CUDA events after warmup and reports milliseconds per call for one, two, and four rows with the maximum history.
 
 ## Sidecar and bridges
 
 The supported sidecar is the v3.0 zero-LoRA FP32 safetensors file with its JSON configuration. The loader checks a caller-supplied trusted SHA-256, configuration and dimensions, tensor names, shapes, FP32 dtype, offsets and complete non-overlapping payload. It rejects missing or unexpected tensors and preserves the previously loaded checkpoint on failure. The standalone test defaults to the expected hash of this release; pass `LOOP4HC_SHA256` at CMake configuration to use another trusted hash.
 
 Both bridges take FP32 rows laid out as `[token, HC stream, hidden]`, with previous passes ordered oldest first. They RMS-match the history to the current anchor per stream, calculate query/key depth attention and softmax over candidates, then apply a low-rank correction and folded pass/remaining gates. Workspace entry projects the concatenated normalized mixed state and anchor. The cross-pass mixer projects only the normalized mixed state, using the history of the same layer. The caller uploads the weights and folded gates, supplies device scratch, and keeps all buffers alive until the CUDA stream completes.
+
+For batches of up to four rows, depth attention uses separate kernels for candidate RMS statistics, query projection, key projection against the query, and softmax mixing. The runtime keeps a transposed copy of each key matrix for coalesced reads in this path. Larger batches use the original per-stream attention kernel. The fast path changes the order of floating-point sums; both paths are checked against the same reference tolerance.
 
 The implemented inference path keeps the anchor candidate: `drop_anchor_slot` in the training module is not implemented. The separate `LoopCD-Hidden` path is not implemented. This sidecar has zero LoRA ranks; nonzero LoRA sidecars are rejected.
 

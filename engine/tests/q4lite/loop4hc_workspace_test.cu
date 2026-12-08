@@ -30,6 +30,7 @@ Loop4HCBridgeWeights upload_weights(const Loop4HCSidecar& sidecar, DeviceBuffers
     Loop4HCBridgeWeights weights{};
     weights.depth.query = upload("q_proj", projection);
     weights.depth.key = upload("k_proj", projection);
+    weights.depth.key_transposed = device.upload(transpose_key(sidecar.tensor(kPrefix + "k_proj")));
     weights.depth.anchor_bias = upload("anchor_logit_bias", kLoop4HCStreams);
     weights.depth.history_bias = upload("slot_bias", kLoop4HCMaxHistory * kLoop4HCStreams);
     weights.norm_mixed = upload("norm_s.weight", kLoop4HCWidth);
@@ -42,19 +43,19 @@ bool test_workspace_real_weights_match_pytorch(const Loop4HCSidecar& sidecar, co
     DeviceBuffers device;
     const auto fixed = upload_weights(sidecar, device);
     const auto* norm_anchor = device.upload(sidecar.tensor(kPrefix + "norm_a.weight"), kLoop4HCWidth);
-    auto* scratch = device.allocate(loop4hc_workspace_scratch_floats(kRows));
+    constexpr int max_rows = 5;
+    auto* scratch = device.allocate(loop4hc_workspace_scratch_floats(max_rows));
     const auto anchor = reference.read("anchor");
     Loop4HCBridgeRows rows{};
-    rows.count = kRows;
-    const auto* anchor_device = device.upload(anchor);
-    auto* output_device = device.allocate(kValues);
+    const auto* anchor_device = device.upload(repeat_rows(anchor, max_rows));
+    auto* output_device = device.allocate(static_cast<size_t>(max_rows) * kLoop4HCWidth);
     for (int i = 0; i < kLoop4HCMaxHistory; ++i)
-        rows.history[i] = device.upload(reference.read("previous." + std::to_string(i)));
+        rows.history[i] = device.upload(repeat_rows(reference.read("previous." + std::to_string(i)), max_rows));
 
     bool matches = true;
     for (const auto& test : kCases) {
         DeviceBuffers conditioned;
-        auto* aliased = test.in_place ? conditioned.upload(anchor) : nullptr;
+        auto* aliased = test.in_place ? conditioned.upload(repeat_rows(anchor, max_rows)) : nullptr;
         rows.anchor = test.in_place ? aliased : anchor_device;
         rows.output = test.in_place ? aliased : output_device;
         auto weights = fixed;
@@ -62,9 +63,13 @@ bool test_workspace_real_weights_match_pytorch(const Loop4HCSidecar& sidecar, co
         weights.attention_gate = conditioned.upload(sidecar.fold_gate(kPrefix + "g_open", test.horizon));
         weights.correction_gate = conditioned.upload(sidecar.fold_gate(kPrefix + "g_mix", test.horizon));
         rows.history_count = test.history_count;
-        const auto status = launch_loop4hc_workspace(weights, norm_anchor, rows, scratch, sidecar.config().rms_eps, nullptr);
-        check_cuda(status, "workspace launch");
-        matches &= compare(test.reference, rows.output, reference.read(test.reference));
+        for (int count = 1; count <= max_rows; ++count) {
+            rows.count = count;
+            if (test.in_place) check_cuda(cudaMemcpy(aliased, anchor_device, static_cast<size_t>(count) * kLoop4HCWidth * sizeof(float), cudaMemcpyDeviceToDevice), "reset alias");
+            check_cuda(launch_loop4hc_workspace(weights, norm_anchor, rows, scratch, sidecar.config().rms_eps, nullptr), "workspace launch");
+            matches &= compare(std::string(test.reference) + ".rows" + std::to_string(count), rows.output,
+                               repeat_rows(reference.read(test.reference), count));
+        }
     }
     return matches;
 }

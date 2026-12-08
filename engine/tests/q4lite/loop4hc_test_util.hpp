@@ -46,6 +46,27 @@ private:
     std::vector<std::unique_ptr<float, decltype(&cudaFree)>> buffers_;
 };
 
+inline std::vector<float> transpose_key(const float* key) {
+    using namespace strata::q4lite;
+    std::vector<float> transposed(kLoop4HCWidth * kLoop4HCQuery);
+    for (int stream = 0; stream < kLoop4HCStreams; ++stream)
+        for (int query = 0; query < kLoop4HCQuery; ++query)
+            for (int hidden = 0; hidden < kLoop4HCHidden; ++hidden)
+                transposed[(static_cast<size_t>(stream) * kLoop4HCQuery + query) * kLoop4HCHidden + hidden] =
+                    key[(static_cast<size_t>(stream) * kLoop4HCHidden + hidden) * kLoop4HCQuery + query];
+    return transposed;
+}
+
+inline std::vector<float> repeat_rows(const std::vector<float>& values, int rows) {
+    using namespace strata::q4lite;
+    std::vector<float> batch(static_cast<size_t>(rows) * kLoop4HCWidth);
+    for (int row = 0; row < rows; ++row) {
+        const auto* source = values.data() + static_cast<size_t>(row % kRows) * kLoop4HCWidth;
+        std::copy(source, source + kLoop4HCWidth, batch.begin() + static_cast<size_t>(row) * kLoop4HCWidth);
+    }
+    return batch;
+}
+
 class Reference {
 public:
     explicit Reference(const std::string& path) : path_(path) {

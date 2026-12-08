@@ -7,13 +7,13 @@ namespace {
 
 bool test_mixer_real_weights_match_pytorch(const Loop4HCSidecar& sidecar, const Reference& reference) {
     DeviceBuffers device;
+    constexpr int max_rows = 5;
     Loop4HCBridgeRows rows{};
-    rows.count = kRows;
-    rows.anchor = device.upload(reference.read("anchor"));
-    rows.output = device.allocate(kValues);
+    rows.anchor = device.upload(repeat_rows(reference.read("anchor"), max_rows));
+    rows.output = device.allocate(static_cast<size_t>(max_rows) * kLoop4HCWidth);
     for (int i = 0; i < kLoop4HCMaxHistory; ++i)
-        rows.history[i] = device.upload(reference.read("previous." + std::to_string(i)));
-    auto* scratch = device.allocate(loop4hc_mixer_scratch_floats(kRows));
+        rows.history[i] = device.upload(repeat_rows(reference.read("previous." + std::to_string(i)), max_rows));
+    auto* scratch = device.allocate(loop4hc_mixer_scratch_floats(max_rows));
     const Loop4HCHorizon horizon{1, 0};
     bool matches = true;
     for (const int layer : sidecar.config().mixer_layers) {
@@ -25,6 +25,7 @@ bool test_mixer_real_weights_match_pytorch(const Loop4HCSidecar& sidecar, const 
         Loop4HCBridgeWeights weights{};
         weights.depth.query = upload("q_proj", kLoop4HCWidth * kLoop4HCQuery);
         weights.depth.key = upload("k_proj", kLoop4HCWidth * kLoop4HCQuery);
+        weights.depth.key_transposed = weights_device.upload(transpose_key(sidecar.tensor(prefix + "k_proj")));
         weights.depth.horizon = weights_device.upload(sidecar.query_horizon(prefix, horizon));
         weights.depth.anchor_bias = upload("self_logit_bias", kLoop4HCStreams);
         weights.depth.history_bias = upload("slot_bias", kLoop4HCMaxHistory * kLoop4HCStreams);
@@ -35,9 +36,12 @@ bool test_mixer_real_weights_match_pytorch(const Loop4HCSidecar& sidecar, const 
         weights.correction_gate = weights_device.upload(sidecar.fold_gate(prefix + "gamma", horizon));
         for (int count = 1; count <= kLoop4HCMaxHistory; ++count) {
             rows.history_count = count;
-            check_cuda(launch_loop4hc_mixer(weights, rows, scratch, sidecar.config().rms_eps, nullptr), "mixer launch");
             const std::string name = "mixer." + std::to_string(layer) + "." + std::to_string(count);
-            matches &= compare(name, rows.output, reference.read(name));
+            for (int batch = 1; batch <= max_rows; ++batch) {
+                rows.count = batch;
+                check_cuda(launch_loop4hc_mixer(weights, rows, scratch, sidecar.config().rms_eps, nullptr), "mixer launch");
+                matches &= compare(name + ".rows" + std::to_string(batch), rows.output, repeat_rows(reference.read(name), batch));
+            }
         }
     }
     return matches;

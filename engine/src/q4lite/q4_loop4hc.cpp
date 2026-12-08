@@ -94,10 +94,21 @@ bool Loop4HCRuntime::upload_bridge(const Loop4HCSidecar& sidecar, const std::str
     auto tensor = [&](const char* name, size_t count, const float*& device) {
         return upload(sidecar.tensor(prefix + name), count, device, err);
     };
+    auto tensor_transposed = [&](const char* name, const float*& device) {
+        const auto* source = sidecar.tensor(prefix + name);
+        std::vector<float> transposed(kProjectionFloats);
+        for (int stream = 0; stream < kLoop4HCStreams; ++stream)
+            for (int query = 0; query < kLoop4HCQuery; ++query)
+                for (int hidden = 0; hidden < kLoop4HCHidden; ++hidden)
+                    transposed[(static_cast<size_t>(stream) * kLoop4HCQuery + query) * kLoop4HCHidden + hidden] =
+                        source[(static_cast<size_t>(stream) * kLoop4HCHidden + hidden) * kLoop4HCQuery + query];
+        return upload(transposed.data(), transposed.size(), device, err);
+    };
     Loop4HCBridgeWeights shared{};
     const size_t low_rank = kLoop4HCRank * kLoop4HCWidth;
     if (!tensor("q_proj", kProjectionFloats, shared.depth.query) ||
         !tensor("k_proj", kProjectionFloats, shared.depth.key) ||
+        !tensor_transposed("k_proj", shared.depth.key_transposed) ||
         !tensor(workspace ? "anchor_logit_bias" : "self_logit_bias", kLoop4HCStreams, shared.depth.anchor_bias) ||
         !tensor("slot_bias", kHistoryBiasFloats, shared.depth.history_bias) ||
         !tensor(workspace ? "norm_s.weight" : "norm.weight", kLoop4HCWidth, shared.norm_mixed) ||
